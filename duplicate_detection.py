@@ -433,12 +433,12 @@ Berücksichtige:
 - Unterschiedliche Nummer aber alles andere gleich = verdächtig
 
 Antworte NUR mit JSON:
-{
+{{
   "is_duplicate": true/false,
   "similar_to": [invoice_id1, invoice_id2],
   "confidence": 0.0-1.0,
   "reason": "Kurze Erklärung"
-}"""
+}}"""
 
     try:
         from invoice_extraction import get_anthropic_extraction_model
