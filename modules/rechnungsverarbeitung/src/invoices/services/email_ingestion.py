@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import uuid
+from contextlib import nullcontext
 from datetime import datetime
 from email.header import decode_header
 from typing import Any, Optional
@@ -46,15 +47,17 @@ class EmailIngestionService:
         self.slack_webhook = os.getenv("SLACK_WEBHOOK_URL", "")
         self.upload_dir = os.getenv("UPLOAD_DIR", "/var/www/invoice-app/uploads")
 
-    def poll(self) -> list[dict[str, Any]]:
-        """Poll IMAP inbox for new invoice emails. Returns list of processed items."""
+    def poll(self, *, raise_errors: bool = False) -> list[dict[str, Any]]:
+        """Poll IMAP; scheduled jobs request failures instead of false success."""
         if not all([self.host, self.user, self.password]):
+            if raise_errors:
+                raise RuntimeError("IMAP configuration incomplete")
             logger.warning("IMAP not configured, skipping poll")
             return []
 
         results = []
         try:
-            with imapclient.IMAPClient(self.host, ssl=True) as client:
+            with imapclient.IMAPClient(self.host, ssl=True, timeout=30) as client:
                 client.login(self.user, self.password)
                 client.select_folder(self.folder, readonly=False)
 
@@ -65,17 +68,24 @@ class EmailIngestionService:
                 if not msg_ids:
                     return []
 
-                for uid, data in client.fetch(msg_ids, ["RFC822", "ENVELOPE"]).items():
+                # PEEK preserves unread state until the import has committed.
+                # Fetch one message at a time instead of loading the whole inbox.
+                for uid in msg_ids:
                     try:
+                        data = client.fetch([uid], ["BODY.PEEK[]"])[uid]
                         result = self._process_message(uid, data, client)
                         if result:
                             results.extend(result)
                     except Exception as e:
-                        logger.error(f"email_process_error uid={uid}: {e}")
+                        logger.error("email_process_error uid=%s: %s", uid, type(e).__name__)
+                        if raise_errors:
+                            raise
 
         except Exception as e:
-            logger.error(f"imap_connection_error: {e}")
-            self._notify_slack(f"IMAP Fehler: {e}", is_error=True)
+            logger.error("email_poll_error: %s", type(e).__name__)
+            self._notify_slack(f"IMAP Fehler: {type(e).__name__}", is_error=True)
+            if raise_errors:
+                raise
 
         if results:
             self._notify_slack_summary(results)
@@ -84,13 +94,13 @@ class EmailIngestionService:
 
     def _process_message(self, uid: int, data: dict, client: imapclient.IMAPClient) -> list[dict]:
         """Process a single email message, extract invoice attachments."""
-        raw = data[b"RFC822"]
+        raw = data[b"BODY[]"]
         msg = email.message_from_bytes(raw)
 
         sender = self._decode_header(msg.get("From", ""))
         subject = self._decode_header(msg.get("Subject", ""))
 
-        logger.info(f"email_processing: uid={uid} from={sender} subject={subject}")
+        logger.info("email_processing: uid=%s", uid)
 
         # Tenant resolution must succeed before any customer file is persisted.
         # Unknown senders are quarantined instead of being assigned to a fallback tenant.
@@ -102,66 +112,87 @@ class EmailIngestionService:
             return []
 
         attachments = []
-        for part in msg.walk():
-            content_type = part.get_content_type()
-            filename = part.get_filename()
-            if not filename:
-                continue
+        saved_paths = []
+        try:
+            # All attachments from one message commit together.
+            with get_session() as session:
+                for part in msg.walk():
+                    content_type = part.get_content_type()
+                    filename = part.get_filename()
+                    if not filename:
+                        continue
 
-            filename = self._decode_header(filename)
-            ext = os.path.splitext(filename)[1].lower()
+                    filename = self._decode_header(filename)
+                    ext = os.path.splitext(filename)[1].lower()
 
-            if ext not in self.ALLOWED_EXTENSIONS:
-                continue
+                    if ext not in self.ALLOWED_EXTENSIONS:
+                        continue
 
-            payload = part.get_payload(decode=True)
-            if not payload:
-                continue
+                    payload = part.get_payload(decode=True)
+                    if not payload:
+                        continue
 
-            # Save file
-            file_id = str(uuid.uuid4())
-            safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)
-            save_path = os.path.join(self.upload_dir, f"{file_id}_{safe_name}")
-            os.makedirs(self.upload_dir, exist_ok=True)
+                    # Save file
+                    file_id = str(uuid.uuid4())
+                    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)
+                    save_path = os.path.join(self.upload_dir, f"{file_id}_{safe_name}")
+                    os.makedirs(self.upload_dir, exist_ok=True)
 
-            with open(save_path, "wb") as f:
-                f.write(payload)
+                    saved_paths.append(save_path)
+                    with open(save_path, "wb") as f:
+                        f.write(payload)
 
-            file_hash = hashlib.sha256(payload).hexdigest()
+                    file_hash = hashlib.sha256(payload).hexdigest()
 
-            # Create invoice record
-            doc_id = str(uuid.uuid4())
-            self._create_invoice_record(
-                document_id=doc_id,
-                file_name=filename,
-                file_path=save_path,
-                file_hash=file_hash,
-                mime_type=content_type,
-                sender=sender,
-                subject=subject,
-                tenant_id=tenant_id,
-            )
+                    # Create invoice record
+                    doc_id = str(uuid.uuid4())
+                    self._create_invoice_record(
+                        document_id=doc_id,
+                        file_name=filename,
+                        file_path=save_path,
+                        file_hash=file_hash,
+                        mime_type=content_type,
+                        sender=sender,
+                        subject=subject,
+                        tenant_id=tenant_id,
+                        session=session,
+                    )
 
-            attachments.append({
-                "document_id": doc_id,
-                "file_name": filename,
-                "sender": sender,
-                "subject": subject,
-                "size_kb": round(len(payload) / 1024, 1),
-                "file_hash": file_hash[:16],
-            })
+                    attachments.append({
+                        "document_id": doc_id,
+                        "file_name": filename,
+                        "sender": sender,
+                        "subject": subject,
+                        "size_kb": round(len(payload) / 1024, 1),
+                        "file_hash": file_hash[:16],
+                    })
+        except Exception:
+            for path in saved_paths:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    logger.warning("email_attachment_cleanup_failed")
+            raise
 
         # Mark as seen / move to processed
         if attachments:
-            self._move_message(client, uid, self.processed_folder)
+            client.add_flags([uid], ["\\Seen"])
+            try:
+                if self.processed_folder:
+                    if not client.folder_exists(self.processed_folder):
+                        client.create_folder(self.processed_folder)
+                    client.move([uid], self.processed_folder)
+            except Exception as error:
+                # The committed import remains seen, preventing duplicate polling.
+                logger.warning("email_move_failed uid=%s: %s", uid, type(error).__name__)
 
         return attachments
 
     def _create_invoice_record(self, document_id: str, file_name: str, file_path: str,
                                 file_hash: str, mime_type: str, sender: str,
-                                subject: str, tenant_id: str):
+                                subject: str, tenant_id: str, session=None):
         """Insert invoice into database with uploaded status."""
-        with get_session() as s:
+        with (nullcontext(session) if session is not None else get_session()) as s:
             s.execute(text("""
                 INSERT INTO invoices (document_id, tenant_id, document_type, file_name,
                     mime_type, uploaded_by, uploaded_at, source_system, status)
@@ -175,16 +206,15 @@ class EmailIngestionService:
 
             # Create upload event
             s.execute(text("""
-                INSERT INTO invoice_events (id, document_id, tenant_id, event_type,
+                INSERT INTO invoice_events (document_id, tenant_id, event_type,
                     status_from, status_to, actor, created_at, details)
-                VALUES (:id, :did, :tid, 'uploaded', NULL, 'uploaded', :actor, :now, :details)
+                VALUES (:did, :tid, 'uploaded', NULL, 'uploaded', :actor, :now, :details)
             """), {
-                "id": str(uuid.uuid4()), "did": document_id, "tid": tenant_id,
+                "did": document_id, "tid": tenant_id,
                 "actor": "email-ingestion",
                 "now": datetime.utcnow(),
                 "details": json.dumps({"source": "email", "sender": sender, "subject": subject, "hash": file_hash}),
             })
-            s.commit()
 
     def _resolve_tenant(self, sender: str) -> str:
         """Resolve sender email to an explicit tenant mapping; fail closed if absent."""
