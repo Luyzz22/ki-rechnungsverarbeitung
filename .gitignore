@@ -138,3 +138,9 @@ infra/azure/nonprod/nonprod.local.bicepparam
 
 # --- Local AI editor workspace ---
 .cursor/
+
+# Production release staging, private backups and rollback environments
+.release-backups/
+.release-staging/
+.venv-release-*/
+venv.rollback-*/

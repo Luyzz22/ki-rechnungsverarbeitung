@@ -41,6 +41,9 @@ class _FakeImapClient:
         self.created_folders = []
         self.moves = []
 
+    def folder_exists(self, folder):
+        return folder in self.created_folders
+
     def create_folder(self, folder):
         self.created_folders.append(folder)
 
@@ -120,7 +123,7 @@ def test_unmapped_message_is_quarantined_before_attachment_persistence(monkeypat
     client = _FakeImapClient()
     result = service._process_message(
         123,
-        {b"RFC822": message.as_bytes()},
+        {b"BODY[]": message.as_bytes()},
         client,
     )
 

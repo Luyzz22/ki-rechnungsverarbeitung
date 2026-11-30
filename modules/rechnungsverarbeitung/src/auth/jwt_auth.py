@@ -1,4 +1,5 @@
 """JWT Authentication & API Key Auth for SBS Nexus Finance API."""
+
 from __future__ import annotations
 
 import hashlib
@@ -7,13 +8,13 @@ import logging
 import os
 import secrets
 import time
-from typing import Optional
 
+import jwt
+from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
+from jwt.exceptions import InvalidTokenError
 from pydantic import BaseModel
-from dotenv import load_dotenv
 
 load_dotenv()
 
@@ -25,7 +26,7 @@ logger = logging.getLogger(__name__)
 # fails closed at first JWT operation when JWT_SECRET_KEY is missing in
 # production. ENVIRONMENT=development allows a clearly insecure fallback.
 _DEV_JWT_SECRET_FALLBACK = "DEV-INSECURE-JWT-SECRET-CHANGE-ME"  # noqa: S105
-_jwt_secret_cache: Optional[str] = None
+_jwt_secret_cache: str | None = None
 
 
 def _resolve_jwt_secret() -> str:
@@ -89,7 +90,7 @@ class TokenPayload(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str
-    token_type: str = "bearer"
+    token_type: str = "bearer"  # noqa: S105 - OAuth transport label, not a credential
     expires_in: int = ACCESS_TOKEN_EXPIRE_MINUTES * 60
 
 
@@ -151,8 +152,8 @@ def create_tokens(user_id: str, tenant_id: str, role: str = "user") -> TokenResp
 def decode_token(token: str) -> dict:
     try:
         return jwt.decode(token, _resolve_jwt_secret(), algorithms=[ALGORITHM])
-    except JWTError as e:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Invalid token: {e}")
+    except InvalidTokenError as e:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Invalid token: {e}") from None
 
 
 def _password_credential_binding(password_hash: str) -> str:
@@ -229,7 +230,7 @@ def password_action_matches_current_credential(payload: dict, password_hash: str
 _ALLOWED_API_KEY_ROLES = frozenset({"user", "viewer", "editor", "admin", "service"})
 
 
-def _resolve_api_key_identity(api_key: str) -> Optional[UserAuth]:
+def _resolve_api_key_identity(api_key: str) -> UserAuth | None:
     """Resolve a matching API key only to an explicitly configured tenant identity."""
     configured_key = os.getenv("SBS_API_KEY", "")
     if not configured_key or not secrets.compare_digest(api_key, configured_key):
@@ -240,9 +241,7 @@ def _resolve_api_key_identity(api_key: str) -> Optional[UserAuth]:
     role = os.getenv("SBS_API_KEY_ROLE", "").strip().lower()
 
     if not tenant_id or not user_id or role not in _ALLOWED_API_KEY_ROLES:
-        logger.error(
-            "SECURITY: SBS_API_KEY matched but its scoped identity configuration is incomplete or invalid"
-        )
+        logger.error("SECURITY: SBS_API_KEY matched but its scoped identity configuration is incomplete or invalid")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="API key authentication unavailable",
@@ -257,8 +256,8 @@ def generate_api_key() -> str:
 
 # --- Dependencies ---
 async def get_current_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
-    api_key: Optional[str] = Security(api_key_header),
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+    api_key: str | None = Security(api_key_header),
 ) -> UserAuth:
     # API keys are tenant-scoped and require an explicit configured identity.
     if api_key:
@@ -295,9 +294,9 @@ def require_role(role: str):
 
 # Legacy compatibility — authenticated tenant remains canonical.
 async def get_tenant_from_auth(
-    credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
-    api_key: Optional[str] = Security(api_key_header),
-    x_tenant_id: Optional[str] = None,
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+    api_key: str | None = Security(api_key_header),
+    x_tenant_id: str | None = None,
 ) -> str:
     """Resolve tenant only from authenticated identity; never trust a header fallback."""
     user = await get_current_user(credentials, api_key)
