@@ -144,3 +144,7 @@ infra/azure/nonprod/nonprod.local.bicepparam
 .release-staging/
 .venv-release-*/
 venv.rollback-*/
+
+# Runtime alias may be a directory or a symlink on the production host.
+/venv
+!web/static/favicon.ico
