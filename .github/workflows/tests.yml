@@ -80,6 +80,7 @@ jobs:
         # den gepatchten SQLite-Pfad nutzt statt der CI-Postgres-Instanz.
         env:
           DATABASE_URL: ""
+          TEST_EMAIL_POSTGRES_URL: postgresql+psycopg://test_user:test_password@localhost:5432/sbs_nexus_test
         run: python -m pytest tests/ -v --tb=short
 
   security:

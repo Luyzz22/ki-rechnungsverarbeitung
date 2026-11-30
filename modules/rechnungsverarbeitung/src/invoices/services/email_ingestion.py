@@ -1,4 +1,5 @@
 """E-Mail Ingestion Service — IMAP Polling, Auto-Upload, Slack Alerts."""
+
 from __future__ import annotations
 
 import email
@@ -11,14 +12,13 @@ import uuid
 from contextlib import nullcontext
 from datetime import datetime
 from email.header import decode_header
-from typing import Any, Optional
+from typing import Any
 
 import imapclient
 import requests
 from dotenv import load_dotenv
-from sqlalchemy import text
-
 from shared.db.session import get_session
+from sqlalchemy import text
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -33,8 +33,11 @@ class EmailIngestionService:
 
     ALLOWED_EXTENSIONS = {".pdf", ".xml", ".png", ".jpg", ".jpeg"}
     ALLOWED_MIMES = {
-        "application/pdf", "text/xml", "application/xml",
-        "image/png", "image/jpeg",
+        "application/pdf",
+        "text/xml",
+        "application/xml",
+        "image/png",
+        "image/jpeg",
     }
 
     def __init__(self):
@@ -158,14 +161,16 @@ class EmailIngestionService:
                         session=session,
                     )
 
-                    attachments.append({
-                        "document_id": doc_id,
-                        "file_name": filename,
-                        "sender": sender,
-                        "subject": subject,
-                        "size_kb": round(len(payload) / 1024, 1),
-                        "file_hash": file_hash[:16],
-                    })
+                    attachments.append(
+                        {
+                            "document_id": doc_id,
+                            "file_name": filename,
+                            "sender": sender,
+                            "subject": subject,
+                            "size_kb": round(len(payload) / 1024, 1),
+                            "file_hash": file_hash[:16],
+                        }
+                    )
         except Exception:
             for path in saved_paths:
                 try:
@@ -188,33 +193,53 @@ class EmailIngestionService:
 
         return attachments
 
-    def _create_invoice_record(self, document_id: str, file_name: str, file_path: str,
-                                file_hash: str, mime_type: str, sender: str,
-                                subject: str, tenant_id: str, session=None):
+    def _create_invoice_record(
+        self,
+        document_id: str,
+        file_name: str,
+        file_path: str,
+        file_hash: str,
+        mime_type: str,
+        sender: str,
+        subject: str,
+        tenant_id: str,
+        session=None,
+    ):
         """Insert invoice into database with uploaded status."""
-        with (nullcontext(session) if session is not None else get_session()) as s:
-            s.execute(text("""
+        with nullcontext(session) if session is not None else get_session() as s:
+            s.execute(
+                text("""
                 INSERT INTO invoices (document_id, tenant_id, document_type, file_name,
                     mime_type, uploaded_by, uploaded_at, source_system, status)
                 VALUES (:did, :tid, :dtype, :fname, :mime, :upby, :now, :src, 'uploaded')
-            """), {
-                "did": document_id, "tid": tenant_id, "dtype": "invoice",
-                "fname": file_name, "mime": mime_type,
-                "upby": f"email:{sender}", "now": datetime.utcnow(),
-                "src": "email-ingestion",
-            })
+            """),
+                {
+                    "did": document_id,
+                    "tid": tenant_id,
+                    "dtype": "invoice",
+                    "fname": file_name,
+                    "mime": mime_type,
+                    "upby": f"email:{sender}",
+                    "now": datetime.utcnow(),
+                    "src": "email-ingestion",
+                },
+            )
 
             # Create upload event
-            s.execute(text("""
+            s.execute(
+                text("""
                 INSERT INTO invoice_events (document_id, tenant_id, event_type,
                     status_from, status_to, actor, created_at, details)
                 VALUES (:did, :tid, 'uploaded', NULL, 'uploaded', :actor, :now, :details)
-            """), {
-                "did": document_id, "tid": tenant_id,
-                "actor": "email-ingestion",
-                "now": datetime.utcnow(),
-                "details": json.dumps({"source": "email", "sender": sender, "subject": subject, "hash": file_hash}),
-            })
+            """),
+                {
+                    "did": document_id,
+                    "tid": tenant_id,
+                    "actor": "email-ingestion",
+                    "now": datetime.utcnow(),
+                    "details": json.dumps({"source": "email", "sender": sender, "subject": subject, "hash": file_hash}),
+                },
+            )
 
     def _resolve_tenant(self, sender: str) -> str:
         """Resolve sender email to an explicit tenant mapping; fail closed if absent."""
@@ -224,9 +249,7 @@ class EmailIngestionService:
 
         addr = email_addr.group().lower()
         with get_session() as s:
-            row = s.execute(
-                text("SELECT tenant_id FROM users WHERE email = :e"), {"e": addr}
-            ).fetchone()
+            row = s.execute(text("SELECT tenant_id FROM users WHERE email = :e"), {"e": addr}).fetchone()
 
         if row and row[0] and str(row[0]).strip():
             return str(row[0]).strip()
@@ -237,10 +260,8 @@ class EmailIngestionService:
         if not folder:
             return
         try:
-            try:
+            if not client.folder_exists(folder):
                 client.create_folder(folder)
-            except Exception:
-                pass  # Folder may already exist.
             client.move([uid], folder)
         except Exception as exc:
             logger.warning(
@@ -284,5 +305,5 @@ class EmailIngestionService:
             lines.append(f"  ... und {len(results) - 5} weitere")
         try:
             requests.post(self.slack_webhook, json={"text": "\n".join(lines)}, timeout=5)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("email_summary_notification_failed: %s", type(exc).__name__)

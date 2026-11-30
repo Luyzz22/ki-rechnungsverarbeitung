@@ -9,8 +9,8 @@ import logging
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 from functools import wraps
-from jose import jwt
-from jose.exceptions import ExpiredSignatureError, JWTError
+import jwt
+from jwt.exceptions import ExpiredSignatureError, InvalidTokenError
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +106,7 @@ def verify_sso_token(token: str) -> Optional[Dict[str, Any]]:
     except ExpiredSignatureError:
         logger.warning("SSO Token abgelaufen")
         return None
-    except JWTError as e:
+    except InvalidTokenError as e:
         logger.warning(f"Ungültiger SSO Token: {e}")
         return None
 
