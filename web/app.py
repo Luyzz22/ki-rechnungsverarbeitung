@@ -252,6 +252,13 @@ UPLOAD_DIR.mkdir(exist_ok=True)
 
 # Mount static files
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    """Serve the shared icon for pages without an explicit icon link."""
+    return RedirectResponse(url="/static/favicon.ico", status_code=307)
+
 app.include_router(budget_router)
 app.include_router(oauth_router)
 app.include_router(invoice_router)  # NEU
